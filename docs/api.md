@@ -14,7 +14,7 @@ Request:
   "temperature": 1.0,
   "top_p": 1.0,
   "top_k": null,
-  "response_format": {"type": "json_object"}
+  "response_format": {"type": "text"}
 }
 ```
 
@@ -26,10 +26,15 @@ Request:
 - Optional `priority` (0–100, default 0): higher-priority requests are
   dequeued by the scheduler before lower-priority ones; FIFO within equal
   priority.
+- `response_format`: only `{"type": "text"}` is accepted. `json_object`,
+  `json_schema`, and regex constraints currently return `400` because no
+  tokenizer-aware grammar backend exists yet.
 - Optional `tools`: OpenAI-style tool/function definitions
   (`[{"type": "function", "function": {"name", "description", "parameters"}}]`,
-  max 64). Tool schemas are folded into the prompt so the model can
-  emit tool calls; responses are not auto-executed.
+  max 64). This is a **prompt hint only**: schemas are folded into the prompt,
+  but Kyro does not return structured `tool_calls`, validate arguments,
+  execute tools, or accept `tool` role results. Responses are not
+  auto-executed.
 - Non-streaming requests are bounded by `KYRO_REQUEST_TIMEOUT_SECS`
   (default 600); exceeding it returns `504` with an
   `{"error": {"message", "type"}}` body. Streaming requests are
@@ -55,11 +60,29 @@ Lists the served model in OpenAI list format.
 
 ## GET /ready
 
-Readiness probe: `200` once the model is loaded and the worker loop is
-running, `503` otherwise. The flag also flips to `503` if the worker
-circuit breaker trips (10 consecutive iteration failures). Use as a
-Kubernetes readiness probe instead of `/health` to avoid routing
-traffic to a cold or failed engine.
+Readiness probe: `200` only after the worker completes model warm-up and
+sets the readiness flag; `503` before that handshake and after any fatal
+worker exit, including a circuit-breaker trip (10 consecutive iteration
+failures). Use as a Kubernetes readiness probe instead of `/health` to avoid
+routing traffic to a cold or failed engine.
+
+`/health` is process liveness only. A live process may still be not ready.
+
+## Authentication
+
+When `KYRO_API_KEY_HASHES` is configured, all routes except `/health` and
+`/ready` require `Authorization: Bearer <key>`. Kyro stores only lowercase
+SHA-256 hex digests; generate one with:
+
+```bash
+printf '%s' "$KYRO_API_KEY" | sha256sum | cut -d' ' -f1
+```
+
+Multiple comma-separated hashes support rotation; remove a hash to revoke a
+key. Cancellation is scoped to the authenticated key. Production startup
+requires either built-in key hashes or an explicit
+`KYRO_TRUSTED_GATEWAY=true` acknowledgement that an authenticating gateway
+fronts the engine. `/metrics` is protected with the same policy.
 
 ## POST /v1/cancel
 
@@ -74,8 +97,9 @@ Request:
 - The `request_id` is returned in the `X-Request-Id` response header of
   the original `POST /v1/chat/completions` call (both streaming and
   non-streaming).
-- `200` if the request was found and cancelled; `400` if no such request
-  exists.
+- `200` if the request was found and belongs to the authenticated caller and
+  was cancelled; `400` if no such request exists or it belongs to another
+  caller.
 - Cancelling a running request frees its KV-cache blocks immediately; the
   client connection is closed by the server.
 

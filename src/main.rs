@@ -34,9 +34,6 @@ async fn main() -> Result<()> {
         dist.rank, dist.world_size
     );
 
-    let block_manager = BlockManager::new(16, 1024, 256);
-    let scheduler_cfg = kyro::scheduler::continuous_batching::SchedulerConfig::default();
-    let scheduler = Arc::new(Mutex::new(Scheduler::new(block_manager, scheduler_cfg)));
     let notify = Arc::new(Notify::new());
 
     let registry = Arc::new(prometheus::Registry::new());
@@ -80,6 +77,20 @@ async fn main() -> Result<()> {
     };
 
     // 4. Load model through ModelLoader when a path is configured; otherwise use the dummy model.
+    let planner_config = match &config.model_path {
+        Some(path) => {
+            let path = std::path::Path::new(path);
+            if path.is_dir() {
+                kyro::model::config::LlamaConfig::from_file(path.join("config.json")).ok()
+            } else {
+                None
+            }
+        }
+        None if config.allow_dummy_model => Some(kyro::model::config::LlamaConfig::llama_7b()),
+        _ => None,
+    }
+    .unwrap_or_else(kyro::model::config::LlamaConfig::llama_7b);
+
     let loaded_model = match &config.model_path {
         Some(path) => {
             let loader = ModelLoader::new(path)
@@ -90,16 +101,49 @@ async fn main() -> Result<()> {
             info!("Model loaded from {}", path);
             model
         }
-        None => {
-            info!("No model path configured; running with dummy model.");
+        None if config.allow_dummy_model => {
+            info!("No model path configured; running with dummy model (development only).");
             let cfg = kyro::model::config::LlamaConfig::llama_7b();
             LoadedModel::Standard(kyro::model::llama::LlamaModel::dummy(&cfg)?)
         }
+        None => {
+            anyhow::bail!(
+                "no model path configured; set KYRO_MODEL_PATH or explicitly enable \
+                 KYRO_ALLOW_DUMMY_MODEL=true for development"
+            );
+        }
     };
 
-    // 5. Start Worker Loop
+    if let Some(tokenizer) = &tokenizer {
+        tokenizer
+            .validate_against_config(&planner_config)
+            .map_err(|e| anyhow::anyhow!("tokenizer/model mismatch: {}", e))?;
+        info!("Tokenizer validated against model configuration");
+    }
+
+    let planner = kyro::memory_planner::MemoryPlanner::from_llama_config(
+        &planner_config,
+        16,
+        2,
+        config.total_memory_bytes,
+        config.reserved_memory_bytes,
+        config.kv_safety_watermark,
+    );
+    info!(
+        "KV memory planner: {} blocks (~{} bytes)",
+        planner.max_gpu_blocks(),
+        planner.estimated_capacity_bytes()
+    );
+    let block_manager = BlockManager::from_planner(planner, 256);
+    let scheduler_cfg = kyro::scheduler::continuous_batching::SchedulerConfig {
+        kv_safety_watermark: config.kv_safety_watermark,
+        ..Default::default()
+    };
+    let scheduler = Arc::new(Mutex::new(Scheduler::new(block_manager, scheduler_cfg)));
+
+    // 5. Start Worker Loop. The worker owns the readiness transition: it sets
+    // the flag only after successful warm-up and clears it on every exit path.
     let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    ready.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut worker = Worker::new(loaded_model, scheduler.clone(), device, metrics.clone())
         .with_ready(ready.clone());
     let worker_notify = notify.clone();
@@ -119,8 +163,10 @@ async fn main() -> Result<()> {
                 config.max_prompt_bytes,
                 config.max_messages,
             )
+            .with_token_channel_capacity(config.token_channel_capacity)
             .with_readiness(ready)
-            .with_timeout(std::time::Duration::from_secs(config.request_timeout_secs)),
+            .with_timeout(std::time::Duration::from_secs(config.request_timeout_secs))
+            .with_auth(config.auth.clone()),
     );
     let app = kyro::api::openai::app(app_state);
     let addr = format!("{}:{}", config.host, config.port);

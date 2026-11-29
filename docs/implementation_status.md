@@ -7,9 +7,13 @@
 
 | Feature | Advertised | Actual Status |
 |---------|-----------|---------------|
-| Continuous Batching | Yes | **Implemented** — `src/scheduler/continuous_batching.rs` |
-| PagedAttention / Block Manager | Yes | **Implemented** — `src/scheduler/block_manager.rs` |
+| Continuous Batching | Yes | **Implemented** — `src/scheduler/continuous_batching.rs` with priority aging |
+| PagedAttention / Block Manager | Yes | **Implemented** — `src/scheduler/block_manager.rs` with memory-planner capacity and KV admission |
 | Prefix Caching (Radix Cache) | Yes | **Implemented** — `src/scheduler/radix_cache.rs` |
+| Bounded queues/channels | — | **Implemented** — in-flight limit, bounded token channels, 429/503 backpressure |
+| Memory planner | — | **Implemented** — `src/memory_planner.rs`, wired through `main.rs` |
+| Fair scheduling | — | **Implemented** — priority aging in scheduler |
+| Stream terminal reasons | — | **Implemented** — timeout/cancelled/stop in SSE final chunk |
 | Chunked Prefill | Yes | **Implemented** — `PREFILL_CHUNK_SIZE` in scheduler |
 | GGUF Quantization | Yes | **Implemented** — `src/model/quantized.rs` via candle |
 | AWQ (4-bit) | Yes (README) | **Stub** — `src/model/quantization/awq.rs` is a no-op cast |
@@ -20,10 +24,13 @@
 | Speculative Decoding | Yes (README) | **Partial** — `src/speculative.rs` has draft loop but no verification, no API, not called by worker |
 | Vision Models | — | **Stub** — `src/model/vision.rs` |
 | MoE | — | **Stub** — `src/model/moe.rs` |
-| Prometheus Metrics | Yes | **Implemented** — `src/metrics.rs` |
+| Prometheus Metrics | Yes | **Implemented** — `src/metrics.rs`; protected by auth when enabled |
 | OpenAI-compatible API | Yes | **Implemented** — `src/api/openai.rs` |
-| Grammar-constrained decoding | Yes | **Implemented** — `src/api/grammar.rs` |
-| Readiness probe | — | **Implemented** — `GET /ready` |
+| Grammar-constrained decoding | Yes | **Unsupported** — JSON/regex are rejected with `400`; no tokenizer-aware grammar backend exists |
+| Structured tool calling | Yes | **Unsupported** — `tools` is a prompt hint only; no typed `tool_calls` |
+| Readiness probe | — | **Implemented** — worker-owned `GET /ready`; warm-up required, cleared on fatal exit |
+| Authentication | — | **Implemented (opt-in)** — hashed bearer keys or explicit trusted-gateway boundary; production fails closed |
+| Dummy model / synthetic tokenizer | — | **Development only** — requires `KYRO_ALLOW_DUMMY_MODEL=true`; rejected in production |
 | Request timeout | — | **Implemented** — `KYRO_REQUEST_TIMEOUT_SECS` env var |
 | Graceful shutdown | — | **Implemented** — SIGINT handler in `main.rs` |
 

@@ -18,10 +18,17 @@ pub struct Request {
     pub top_p: f32,
     /// Scheduling priority: higher values are dequeued first.
     pub priority: u32,
-    /// Channel to send newly generated tokens back to the API for streaming.
-    pub token_sender: Option<tokio::sync::mpsc::UnboundedSender<u32>>,
+    /// Time the request entered the waiting queue, used for priority aging.
+    pub enqueued_at: std::time::Instant,
+    /// Bounded channel to send newly generated tokens back to the API. A slow
+    /// or disconnected consumer is detected with `try_send` and the request is
+    /// cancelled rather than buffering without limit.
+    pub token_sender: Option<tokio::sync::mpsc::Sender<u32>>,
     /// Optional grammar processor for structured output (XGrammar).
     pub grammar_processor: Option<crate::api::grammar::GrammarLogitsProcessor>,
+    /// Authenticated principal that owns this request, used to scope
+    /// cancellation. `anonymous` when authentication is disabled.
+    pub owner: String,
 }
 
 pub const PREFILL_CHUNK_SIZE: usize = 512;
@@ -29,6 +36,13 @@ pub const PREFILL_CHUNK_SIZE: usize = 512;
 pub struct SchedulerConfig {
     pub max_tokens_per_iter: usize,
     pub max_prefill_chunk_size: usize,
+    /// Maximum number of waiting plus running requests. New requests above
+    /// this limit are rejected with an explicit overload error.
+    pub max_in_flight_requests: usize,
+    /// Fraction of KV blocks that admission keeps free as headroom.
+    pub kv_safety_watermark: f64,
+    /// Milliseconds of queue age that add one point of effective priority.
+    pub priority_aging_ms: u64,
 }
 
 impl Default for SchedulerConfig {
@@ -36,8 +50,18 @@ impl Default for SchedulerConfig {
         Self {
             max_tokens_per_iter: 2048,
             max_prefill_chunk_size: 512,
+            max_in_flight_requests: 256,
+            kv_safety_watermark: 0.9,
+            priority_aging_ms: 1000,
         }
     }
+}
+
+/// Admission failure returned when the scheduler cannot accept a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionError {
+    /// The bounded in-flight request limit is reached.
+    Overloaded,
 }
 
 pub struct Scheduler {
@@ -49,6 +73,8 @@ pub struct Scheduler {
     pub cache_hits: u64,
     /// Number of requests that required a full (cold) prefill.
     pub cache_misses: u64,
+    /// Queue wait durations (ms) for requests admitted during the last schedule.
+    pub admitted_queue_waits: Vec<f64>,
 }
 
 impl Scheduler {
@@ -60,10 +86,16 @@ impl Scheduler {
             config,
             cache_hits: 0,
             cache_misses: 0,
+            admitted_queue_waits: Vec::new(),
         }
     }
 
-    pub fn add_request(&mut self, request: Request) {
+    pub fn add_request(&mut self, request: Request) -> Result<(), AdmissionError> {
+        let in_flight = self.waiting_queue.len() + self.running_queue.len();
+        if in_flight >= self.config.max_in_flight_requests {
+            return Err(AdmissionError::Overloaded);
+        }
+
         // Insert by priority (descending); FIFO within equal priority.
         let priority = request.priority;
         let pos = self
@@ -72,9 +104,30 @@ impl Scheduler {
             .position(|r| r.priority < priority)
             .unwrap_or(self.waiting_queue.len());
         self.waiting_queue.insert(pos, request);
+        Ok(())
+    }
+
+    fn age_waiting_queue(&mut self) {
+        if self.config.priority_aging_ms == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let aging_ms = self.config.priority_aging_ms;
+        let mut queued: Vec<Request> = self.waiting_queue.drain(..).collect();
+        queued.sort_by(|a, b| {
+            let age_a = now.duration_since(a.enqueued_at).as_millis().min(100_000) as u64;
+            let age_b = now.duration_since(b.enqueued_at).as_millis().min(100_000) as u64;
+            let eff_a = a.priority as u64 + age_a / aging_ms;
+            let eff_b = b.priority as u64 + age_b / aging_ms;
+            eff_b
+                .cmp(&eff_a)
+                .then_with(|| a.enqueued_at.cmp(&b.enqueued_at))
+        });
+        self.waiting_queue.extend(queued);
     }
 
     pub fn schedule(&mut self) -> (Vec<u64>, Vec<u64>) {
+        self.age_waiting_queue();
         let mut to_prefill = Vec::new();
         let mut to_decode = Vec::new();
         let mut total_tokens = 0;
@@ -112,8 +165,9 @@ impl Scheduler {
             }
 
             let tokens = req.prompt_tokens.clone();
-            if let Some((_blocks, cached_len)) =
-                self.block_manager.allocate_with_prefix(req.id, &tokens)
+            if let Some((_blocks, cached_len)) = self
+                .block_manager
+                .allocate_with_prefix_and_max_tokens(req.id, &tokens, req.max_tokens)
             {
                 let mut req = self.waiting_queue.pop_front().unwrap();
                 req.cached_prefix_len = cached_len;
@@ -138,6 +192,8 @@ impl Scheduler {
                     total_tokens += 1;
                 }
 
+                self.admitted_queue_waits
+                    .push(req.enqueued_at.elapsed().as_secs_f64() * 1000.0);
                 self.running_queue.push(req);
             } else {
                 break;
@@ -162,15 +218,36 @@ impl Scheduler {
         }
     }
 
-    /// Cancels a request by ID, whether it is still waiting or already
-    /// running. Returns true if a matching request was found and removed.
+    /// Cancels a request by ID without an ownership check. Used by the worker
+    /// when shutting down after a fatal error.
     pub fn cancel_request(&mut self, request_id: u64) -> bool {
+        self.cancel_request_for(request_id, None)
+    }
+
+    /// Cancels a request by ID, whether it is still waiting or already
+    /// running. When `owner` is `Some`, the request is only cancelled if it
+    /// belongs to that principal. Returns true if a matching request was found
+    /// and removed.
+    pub fn cancel_request_for(&mut self, request_id: u64, owner: Option<&str>) -> bool {
+        let owned = |req: &Request| match owner {
+            None => true,
+            Some(owner) => req.owner == owner,
+        };
+
         let mut cancelled = false;
-        if let Some(pos) = self.waiting_queue.iter().position(|r| r.id == request_id) {
+        if let Some(pos) = self
+            .waiting_queue
+            .iter()
+            .position(|r| r.id == request_id && owned(r))
+        {
             self.waiting_queue.remove(pos);
             cancelled = true;
         }
-        if let Some(pos) = self.running_queue.iter().position(|r| r.id == request_id) {
+        if let Some(pos) = self
+            .running_queue
+            .iter()
+            .position(|r| r.id == request_id && owned(r))
+        {
             self.running_queue.remove(pos);
             cancelled = true;
         }
@@ -204,6 +281,8 @@ mod tests {
             priority: 0,
             token_sender: None,
             grammar_processor: None,
+            owner: "test".to_string(),
+            enqueued_at: std::time::Instant::now(),
         }
     }
 
@@ -211,7 +290,9 @@ mod tests {
     fn schedules_waiting_request_for_prefill() {
         let bm = BlockManager::new(16, 64, 16);
         let mut sched = Scheduler::new(bm, SchedulerConfig::default());
-        sched.add_request(make_request(1, vec![1, 2, 3, 4], 8));
+        sched
+            .add_request(make_request(1, vec![1, 2, 3, 4], 8))
+            .unwrap();
         let (prefill, decode) = sched.schedule();
         assert_eq!(prefill, vec![1]);
         assert!(decode.is_empty());
@@ -223,9 +304,10 @@ mod tests {
         let cfg = SchedulerConfig {
             max_tokens_per_iter: 4,
             max_prefill_chunk_size: 4,
+            ..SchedulerConfig::default()
         };
         let mut sched = Scheduler::new(bm, cfg);
-        sched.add_request(make_request(1, vec![1; 64], 8));
+        sched.add_request(make_request(1, vec![1; 64], 8)).unwrap();
         let (prefill, _) = sched.schedule();
         assert_eq!(prefill, vec![1]);
         let req = &sched.running_queue[0];
@@ -236,7 +318,7 @@ mod tests {
     fn decode_after_prefill_completes() {
         let bm = BlockManager::new(16, 64, 16);
         let mut sched = Scheduler::new(bm, SchedulerConfig::default());
-        sched.add_request(make_request(1, vec![7], 4));
+        sched.add_request(make_request(1, vec![7], 4)).unwrap();
         sched.schedule();
         sched.running_queue[0].prefill_cursor = 1;
         sched.running_queue[0].is_prefill = false;
@@ -249,7 +331,9 @@ mod tests {
     fn cache_hit_counters_update() {
         let bm = BlockManager::new(16, 64, 16);
         let mut sched = Scheduler::new(bm, SchedulerConfig::default());
-        sched.add_request(make_request(1, vec![1, 2, 3], 4));
+        sched
+            .add_request(make_request(1, vec![1, 2, 3], 4))
+            .unwrap();
         sched.schedule();
         assert_eq!(sched.cache_misses, 1);
         assert_eq!(sched.cache_hits, 0);
@@ -259,7 +343,9 @@ mod tests {
     fn cancel_waiting_request() {
         let bm = BlockManager::new(16, 64, 16);
         let mut sched = Scheduler::new(bm, SchedulerConfig::default());
-        sched.add_request(make_request(1, vec![1, 2, 3], 4));
+        sched
+            .add_request(make_request(1, vec![1, 2, 3], 4))
+            .unwrap();
         assert!(sched.cancel_request(1));
         assert!(sched.waiting_queue.is_empty());
         assert!(sched.running_queue.is_empty());
@@ -269,7 +355,9 @@ mod tests {
     fn cancel_running_request() {
         let bm = BlockManager::new(16, 64, 16);
         let mut sched = Scheduler::new(bm, SchedulerConfig::default());
-        sched.add_request(make_request(1, vec![1, 2, 3], 4));
+        sched
+            .add_request(make_request(1, vec![1, 2, 3], 4))
+            .unwrap();
         sched.schedule();
         assert!(sched.cancel_request(1));
         assert!(sched.running_queue.is_empty());
@@ -283,16 +371,32 @@ mod tests {
     }
 
     #[test]
+    fn cancel_request_is_scoped_to_owner() {
+        let bm = BlockManager::new(16, 64, 16);
+        let mut sched = Scheduler::new(bm, SchedulerConfig::default());
+        let mut request = make_request(1, vec![1, 2, 3], 4);
+        request.owner = "alice".to_string();
+        sched.add_request(request).unwrap();
+
+        assert!(!sched.cancel_request_for(1, Some("bob")));
+        assert_eq!(sched.waiting_queue.len(), 1);
+        assert!(sched.cancel_request_for(1, Some("alice")));
+        assert!(sched.waiting_queue.is_empty());
+    }
+
+    #[test]
     fn higher_priority_dequeued_first() {
         let bm = BlockManager::new(16, 64, 16);
         let mut sched = Scheduler::new(bm, SchedulerConfig::default());
-        sched.add_request(make_request(1, vec![1, 2, 3], 4));
+        sched
+            .add_request(make_request(1, vec![1, 2, 3], 4))
+            .unwrap();
         let mut high = make_request(2, vec![1, 2, 3], 4);
         high.priority = 10;
-        sched.add_request(high);
+        sched.add_request(high).unwrap();
         let mut med = make_request(3, vec![1, 2, 3], 4);
         med.priority = 5;
-        sched.add_request(med);
+        sched.add_request(med).unwrap();
 
         let (prefill, _) = sched.schedule();
         assert_eq!(
@@ -306,10 +410,32 @@ mod tests {
     fn equal_priority_is_fifo() {
         let bm = BlockManager::new(16, 64, 16);
         let mut sched = Scheduler::new(bm, SchedulerConfig::default());
-        sched.add_request(make_request(1, vec![1, 2, 3], 4));
-        sched.add_request(make_request(2, vec![1, 2, 3], 4));
+        sched
+            .add_request(make_request(1, vec![1, 2, 3], 4))
+            .unwrap();
+        sched
+            .add_request(make_request(2, vec![1, 2, 3], 4))
+            .unwrap();
         let (prefill, _) = sched.schedule();
         assert_eq!(prefill, vec![1, 2], "equal priority preserves FIFO order");
+    }
+
+    #[test]
+    fn rejects_requests_above_in_flight_limit() {
+        let bm = BlockManager::new(16, 64, 16);
+        let cfg = SchedulerConfig {
+            max_in_flight_requests: 1,
+            ..SchedulerConfig::default()
+        };
+        let mut sched = Scheduler::new(bm, cfg);
+        sched
+            .add_request(make_request(1, vec![1, 2, 3], 4))
+            .unwrap();
+        assert_eq!(
+            sched.add_request(make_request(2, vec![1, 2, 3], 4)),
+            Err(AdmissionError::Overloaded)
+        );
+        assert_eq!(sched.waiting_queue.len(), 1);
     }
 }
 
@@ -334,25 +460,30 @@ mod property_tests {
         let cfg = SchedulerConfig {
             max_tokens_per_iter: 32,
             max_prefill_chunk_size: 16,
+            ..SchedulerConfig::default()
         };
         let mut sched = Scheduler::new(bm, cfg);
         let mut rng = Rng(0xdeadbeef);
         for i in 0..16 {
             let len = 1 + (rng.next() % 64) as usize;
-            sched.add_request(Request {
-                id: i,
-                prompt_tokens: vec![1; len],
-                generated_tokens: Vec::new(),
-                max_tokens: 4,
-                is_prefill: true,
-                cached_prefix_len: 0,
-                prefill_cursor: 0,
-                temperature: 1.0,
-                top_p: 1.0,
-                priority: 0,
-                token_sender: None,
-                grammar_processor: None,
-            });
+            sched
+                .add_request(Request {
+                    id: i,
+                    prompt_tokens: vec![1; len],
+                    generated_tokens: Vec::new(),
+                    max_tokens: 4,
+                    is_prefill: true,
+                    cached_prefix_len: 0,
+                    prefill_cursor: 0,
+                    temperature: 1.0,
+                    top_p: 1.0,
+                    priority: 0,
+                    token_sender: None,
+                    grammar_processor: None,
+                    owner: "test".to_string(),
+                    enqueued_at: std::time::Instant::now(),
+                })
+                .unwrap();
         }
         for _ in 0..32 {
             let (prefill, decode) = sched.schedule();

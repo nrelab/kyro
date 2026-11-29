@@ -1,14 +1,17 @@
 #![allow(dead_code)]
 
 use candle_core::{Result, Tensor};
-use std::collections::HashSet;
 
 #[derive(Default, Clone)]
 #[allow(dead_code)]
 pub enum GrammarConstraint {
     #[default]
     None,
+    /// Reserved for a future tokenizer-aware JSON grammar. The API rejects
+    /// this constraint until a real grammar backend exists.
     Json,
+    /// Reserved for a future regex DFA. The API rejects this constraint until
+    /// a real tokenizer-aware DFA exists.
     Regex(String),
 }
 
@@ -33,27 +36,18 @@ impl GrammarLogitsProcessor {
         }
     }
 
-    pub fn apply_grammar_mask(&mut self, logits: &Tensor, vocab_size: usize) -> Result<Tensor> {
-        let valid_tokens = self.get_valid_tokens(vocab_size);
-        let mut mask_data = vec![f32::NEG_INFINITY; vocab_size];
-        for &token_id in &valid_tokens {
-            if token_id < vocab_size {
-                mask_data[token_id] = 0.0;
-            }
-        }
-        let mask = Tensor::from_slice(&mask_data, (vocab_size,), logits.device())?
-            .to_dtype(logits.dtype())?;
-        logits.broadcast_add(&mask)
-    }
-
-    fn get_valid_tokens(&self, vocab_size: usize) -> HashSet<usize> {
+    /// Applies a token mask for supported constraints. JSON and regex are not
+    /// implemented yet and return an explicit error rather than silently
+    /// accepting invalid output.
+    pub fn apply_grammar_mask(&mut self, logits: &Tensor, _vocab_size: usize) -> Result<Tensor> {
         match &self.constraint {
-            GrammarConstraint::None => (0..vocab_size).collect(),
-            GrammarConstraint::Json => {
-                let valid = vec![0, 10, 32, 34, 91, 93, 123, 125];
-                valid.into_iter().collect()
-            }
-            GrammarConstraint::Regex(_) => (0..vocab_size).collect(),
+            GrammarConstraint::None => Ok(logits.clone()),
+            GrammarConstraint::Json => Err(candle_core::Error::Msg(
+                "JSON grammar constraints are not implemented".to_string(),
+            )),
+            GrammarConstraint::Regex(_) => Err(candle_core::Error::Msg(
+                "regex grammar constraints are not implemented".to_string(),
+            )),
         }
     }
 
@@ -68,14 +62,17 @@ mod tests {
     use candle_core::Device;
 
     #[test]
-    fn json_constraint_masks_invalid_tokens() {
+    fn json_constraint_is_rejected_until_implemented() {
         let mut proc = GrammarLogitsProcessor::new(GrammarConstraint::Json);
         let logits = Tensor::zeros((16,), candle_core::DType::F32, &Device::Cpu).unwrap();
-        let masked = proc.apply_grammar_mask(&logits, 16).unwrap();
-        let vals: Vec<f32> = masked.to_vec1().unwrap();
-        // Token 0 is valid for JSON; token 1 is not.
-        assert_eq!(vals[0], 0.0);
-        assert_eq!(vals[1], f32::NEG_INFINITY);
+        assert!(proc.apply_grammar_mask(&logits, 16).is_err());
+    }
+
+    #[test]
+    fn regex_constraint_is_rejected_until_implemented() {
+        let mut proc = GrammarLogitsProcessor::new(GrammarConstraint::Regex("a+".to_string()));
+        let logits = Tensor::zeros((16,), candle_core::DType::F32, &Device::Cpu).unwrap();
+        assert!(proc.apply_grammar_mask(&logits, 16).is_err());
     }
 
     #[test]

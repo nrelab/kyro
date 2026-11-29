@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
-use anyhow::Result;
+use crate::model::config::LlamaConfig;
+use anyhow::{bail, Result};
 use std::path::Path;
 use tokenizers::Tokenizer;
 
@@ -29,6 +30,31 @@ impl LuminaTokenizer {
             .decode(tokens, true)
             .map_err(|e| anyhow::anyhow!(e))?;
         Ok(decoded)
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.tokenizer.get_vocab_size(true)
+    }
+
+    /// Startup contract: the tokenizer vocabulary must match the model config
+    /// and the tokenizer must round-trip a non-empty probe string.
+    pub fn validate_against_config(&self, config: &LlamaConfig) -> Result<()> {
+        if self.vocab_size() != config.vocab_size {
+            bail!(
+                "tokenizer vocabulary size {} does not match model vocabulary size {}",
+                self.vocab_size(),
+                config.vocab_size
+            );
+        }
+        let probe = self.encode("kyro")?;
+        if probe.is_empty() {
+            bail!("tokenizer produced no tokens for a non-empty probe");
+        }
+        let decoded = self.decode(&probe)?;
+        if decoded.trim().is_empty() {
+            bail!("tokenizer probe did not round-trip");
+        }
+        Ok(())
     }
 }
 
