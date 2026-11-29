@@ -17,6 +17,15 @@ pub struct EngineMetrics {
     pub kv_cache_usage: Gauge,
     pub worker_errors_total: Counter,
     pub worker_tripped: Gauge,
+    pub admission_rejected_total: Counter,
+    pub client_disconnected_total: Counter,
+    pub client_backpressure_total: Counter,
+    pub requests_cancelled_total: Counter,
+    pub queue_wait_ms: Histogram,
+    pub prefix_tokens_reused: Gauge,
+    pub cache_evictions_total: Gauge,
+    pub kv_allocated_bytes: Gauge,
+    pub kv_peak_allocated_bytes: Gauge,
 }
 
 impl EngineMetrics {
@@ -96,6 +105,60 @@ impl EngineMetrics {
             registry
         )?;
 
+        let admission_rejected_total = prometheus::register_counter_with_registry!(
+            "kyro_admission_rejected_total",
+            "Requests rejected because the in-flight limit was reached",
+            registry
+        )?;
+
+        let client_disconnected_total = prometheus::register_counter_with_registry!(
+            "kyro_client_disconnected_total",
+            "Requests cancelled because the client dropped its token channel",
+            registry
+        )?;
+
+        let client_backpressure_total = prometheus::register_counter_with_registry!(
+            "kyro_client_backpressure_total",
+            "Requests cancelled because the bounded token channel stayed full",
+            registry
+        )?;
+
+        let requests_cancelled_total = prometheus::register_counter_with_registry!(
+            "kyro_requests_cancelled_total",
+            "Requests explicitly cancelled by clients",
+            registry
+        )?;
+
+        let queue_wait_ms = prometheus::register_histogram_with_registry!(
+            "kyro_queue_wait_ms",
+            "Time spent waiting in the scheduler queue",
+            registry
+        )?;
+
+        let prefix_tokens_reused = prometheus::register_gauge_with_registry!(
+            "kyro_prefix_tokens_reused_total",
+            "Prompt tokens reused from the prefix cache",
+            registry
+        )?;
+
+        let cache_evictions_total = prometheus::register_gauge_with_registry!(
+            "kyro_cache_evictions_total",
+            "Prefix-cache blocks evicted under pressure",
+            registry
+        )?;
+
+        let kv_allocated_bytes = prometheus::register_gauge_with_registry!(
+            "kyro_kv_allocated_bytes",
+            "Logical bytes currently owned by admitted requests",
+            registry
+        )?;
+
+        let kv_peak_allocated_bytes = prometheus::register_gauge_with_registry!(
+            "kyro_kv_peak_allocated_bytes",
+            "High-water mark of logical KV bytes owned by requests",
+            registry
+        )?;
+
         Ok(Arc::new(Self {
             total_requests,
             requests_by_model,
@@ -109,6 +172,15 @@ impl EngineMetrics {
             kv_cache_usage,
             worker_errors_total,
             worker_tripped,
+            admission_rejected_total,
+            client_disconnected_total,
+            client_backpressure_total,
+            requests_cancelled_total,
+            queue_wait_ms,
+            prefix_tokens_reused,
+            cache_evictions_total,
+            kv_allocated_bytes,
+            kv_peak_allocated_bytes,
         }))
     }
 }
@@ -134,6 +206,15 @@ mod tests {
         m.time_to_first_token.observe(12.0);
         m.time_between_tokens.observe(3.0);
         m.token_latency.observe(0.5);
+        m.admission_rejected_total.inc();
+        m.client_disconnected_total.inc();
+        m.client_backpressure_total.inc();
+        m.requests_cancelled_total.inc();
+        m.queue_wait_ms.observe(1.0);
+        m.prefix_tokens_reused.set(2.0);
+        m.cache_evictions_total.set(1.0);
+        m.kv_allocated_bytes.set(10.0);
+        m.kv_peak_allocated_bytes.set(20.0);
 
         let gathered = registry.gather();
         let names: Vec<_> = gathered.iter().map(|mf| mf.name().to_string()).collect();
@@ -150,6 +231,15 @@ mod tests {
             "kyro_token_latency_seconds",
             "kyro_worker_errors_total",
             "kyro_worker_circuit_breaker_tripped",
+            "kyro_admission_rejected_total",
+            "kyro_client_disconnected_total",
+            "kyro_client_backpressure_total",
+            "kyro_requests_cancelled_total",
+            "kyro_queue_wait_ms",
+            "kyro_prefix_tokens_reused_total",
+            "kyro_cache_evictions_total",
+            "kyro_kv_allocated_bytes",
+            "kyro_kv_peak_allocated_bytes",
         ] {
             assert!(
                 names.iter().any(|n| n == expected),

@@ -6,10 +6,11 @@ Recommended Service Level Objectives and Prometheus alerting rules for productio
 
 | SLO | Target | Measurement |
 |-----|--------|-------------|
-| Availability | 99.9% | `GET /health` success rate over 30 days |
+| Serving readiness | 99.9% | `GET /ready` success rate over 30 days (not `/health`) |
+| Process liveness | best-effort | `GET /health` success rate; liveness does **not** imply serving |
 | TTFT p99 | < 2s | `kyro_ttft_ms` histogram, prompts ≤ 4K tokens |
 | TBT p99 | < 100ms | `kyro_tbt_ms` histogram |
-| Request success rate | > 99% | Non-5xx responses / total requests |
+| Request success rate | > 99% | Non-5xx completion responses / total completion requests |
 | Queue depth | < 50 | `kyro_queue_depth` sustained |
 | KV cache usage | < 90% | `kyro_kv_cache_usage_percent` (updated per worker iteration and on `/metrics` scrape) |
 

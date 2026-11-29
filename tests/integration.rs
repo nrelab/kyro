@@ -1,11 +1,13 @@
 use kyro::api::openai::{self, AppState};
 use kyro::api::tokenizer::LuminaTokenizer;
+use kyro::config::AuthConfig;
 use kyro::metrics::EngineMetrics;
 use kyro::model::loader::LoadedModel;
 use kyro::model::{config::LlamaConfig, llama::LlamaModel, loader::ModelLoader};
 use kyro::scheduler::block_manager::BlockManager;
 use kyro::scheduler::continuous_batching::{Scheduler, SchedulerConfig};
 use kyro::worker::Worker;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::sync::{Mutex, Notify};
 
@@ -245,7 +247,7 @@ async fn test_invalid_temperature_rejected() {
 }
 
 #[tokio::test]
-async fn test_json_response_format_accepted() {
+async fn test_json_response_format_rejected_until_grammar_exists() {
     let (state, _tmp) = setup_engine();
     let app = openai::app(state);
     let body = serde_json::json!({
@@ -265,7 +267,12 @@ async fn test_json_response_format_accepted() {
     )
     .await
     .unwrap();
-    assert_eq!(response.status(), 200);
+    assert_eq!(response.status(), 400);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(text.contains("not supported"));
 }
 
 #[tokio::test]
@@ -660,4 +667,269 @@ async fn test_cancel_inflight_request() {
     // Background request completes after cancellation (channel closed).
     let status = bg.await.unwrap();
     assert_eq!(status, 200);
+}
+
+fn sha256_hex(key: &str) -> String {
+    let digest = Sha256::digest(key.as_bytes());
+    digest.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn auth_state(keys: &[&str]) -> (Arc<AppState>, tempfile::TempPath) {
+    let (tokenizer, tmp) = make_test_tokenizer();
+    let block_manager = BlockManager::new(16, 1024, 256);
+    let scheduler = Arc::new(Mutex::new(Scheduler::new(
+        block_manager,
+        SchedulerConfig::default(),
+    )));
+    let notify = Arc::new(Notify::new());
+    let registry = prometheus::Registry::new();
+    let metrics = EngineMetrics::new(&registry).unwrap();
+    let cfg = LlamaConfig::llama_7b();
+    let model = LoadedModel::Standard(LlamaModel::dummy(&cfg).unwrap());
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut worker = Worker::new(model, scheduler.clone(), candle_core::Device::Cpu, metrics)
+        .with_ready(ready.clone());
+    let worker_notify = notify.clone();
+    tokio::spawn(async move {
+        let _ = worker.run_loop(worker_notify).await;
+    });
+
+    let state = Arc::new(
+        AppState::new(
+            scheduler,
+            notify,
+            Some(Arc::new(tokenizer)),
+            "kyro".to_string(),
+        )
+        .with_readiness(ready)
+        .with_auth(AuthConfig {
+            api_key_hashes: keys.iter().map(|key| sha256_hex(key)).collect(),
+            trust_gateway: false,
+        }),
+    );
+    (state, tmp)
+}
+
+#[tokio::test]
+async fn test_auth_required_for_protected_routes() {
+    let (state, _tmp) = auth_state(&["secret-key"]);
+    let app = openai::app(state);
+
+    for uri in ["/v1/models", "/metrics"] {
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 401, "{uri} must require authentication");
+    }
+
+    let response = tower::ServiceExt::oneshot(
+        app,
+        axum::http::Request::builder()
+            .uri("/health")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn test_auth_accepts_matching_bearer_key() {
+    let (state, _tmp) = auth_state(&["secret-key"]);
+    let app = openai::app(state);
+
+    let wrong = tower::ServiceExt::oneshot(
+        app.clone(),
+        axum::http::Request::builder()
+            .uri("/v1/models")
+            .header("authorization", "Bearer wrong-key")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrong.status(), 401);
+
+    let ok = tower::ServiceExt::oneshot(
+        app,
+        axum::http::Request::builder()
+            .uri("/v1/models")
+            .header("authorization", "Bearer secret-key")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok.status(), 200);
+}
+
+#[tokio::test]
+async fn test_cancel_is_scoped_to_authenticated_owner() {
+    let (tokenizer, _tmp) = make_test_tokenizer();
+    let block_manager = BlockManager::new(16, 1024, 256);
+    let scheduler = Arc::new(Mutex::new(Scheduler::new(
+        block_manager,
+        SchedulerConfig::default(),
+    )));
+    let notify = Arc::new(Notify::new());
+    let registry = prometheus::Registry::new();
+    let metrics = EngineMetrics::new(&registry).unwrap();
+    let cfg = LlamaConfig::llama_7b();
+    let model = LoadedModel::Standard(LlamaModel::dummy(&cfg).unwrap());
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut worker = Worker::new(model, scheduler.clone(), candle_core::Device::Cpu, metrics)
+        .with_ready(ready.clone());
+    let worker_notify = notify.clone();
+    tokio::spawn(async move {
+        let _ = worker.run_loop(worker_notify).await;
+    });
+    let state = Arc::new(
+        AppState::new(
+            scheduler.clone(),
+            notify.clone(),
+            Some(Arc::new(tokenizer)),
+            "kyro".to_string(),
+        )
+        .with_readiness(ready)
+        .with_limits(4096, 10 * 1024 * 1024, 256)
+        .with_auth(AuthConfig {
+            api_key_hashes: vec![sha256_hex("alice-key"), sha256_hex("bob-key")],
+            trust_gateway: false,
+        }),
+    );
+    let app = Arc::new(openai::app(state));
+
+    let long_prompt = "hello world ".repeat(10_000);
+    let app_bg = app.clone();
+    let bg = tokio::spawn(async move {
+        let body = serde_json::json!({
+            "model": "kyro",
+            "max_tokens": 4,
+            "prompt": long_prompt
+        });
+        tower::ServiceExt::oneshot(
+            app_bg.as_ref().clone(),
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer alice-key")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+    });
+
+    let mut request_id = None;
+    for _ in 0..1000 {
+        let sched = scheduler.lock().await;
+        let id = sched.waiting_queue.front().map(|r| r.id);
+        drop(sched);
+        if let Some(id) = id {
+            request_id = Some(id);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let request_id = request_id.expect("request should be queued");
+
+    let cancel_body = serde_json::json!({"request_id": request_id});
+    let denied = tower::ServiceExt::oneshot(
+        app.as_ref().clone(),
+        axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/cancel")
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer bob-key")
+            .body(axum::body::Body::from(cancel_body.to_string()))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(denied.status(), 400);
+    {
+        let sched = scheduler.lock().await;
+        assert_eq!(sched.waiting_queue.len(), 1);
+    }
+
+    let allowed = tower::ServiceExt::oneshot(
+        app.as_ref().clone(),
+        axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/cancel")
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer alice-key")
+            .body(axum::body::Body::from(cancel_body.to_string()))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(allowed.status(), 200);
+    assert_eq!(bg.await.unwrap(), 200);
+}
+
+#[tokio::test]
+async fn test_worker_owns_readiness_transition() {
+    let block_manager = BlockManager::new(16, 1024, 256);
+    let scheduler = Arc::new(Mutex::new(Scheduler::new(
+        block_manager,
+        SchedulerConfig::default(),
+    )));
+    let notify = Arc::new(Notify::new());
+    let registry = prometheus::Registry::new();
+    let metrics = EngineMetrics::new(&registry).unwrap();
+    let cfg = LlamaConfig::llama_7b();
+    let model = LoadedModel::Standard(LlamaModel::dummy(&cfg).unwrap());
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut worker =
+        Worker::new(model, scheduler, candle_core::Device::Cpu, metrics).with_ready(ready.clone());
+
+    assert!(!ready.load(std::sync::atomic::Ordering::SeqCst));
+    let worker_notify = notify.clone();
+    tokio::spawn(async move {
+        let _ = worker.run_loop(worker_notify).await;
+    });
+
+    let became_ready = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if ready.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        became_ready.is_ok(),
+        "worker should set readiness after warm-up"
+    );
+}
+
+#[test]
+fn test_kubernetes_manifest_probes() {
+    let manifest = include_str!("../deploy/k8s-deployment.yaml");
+    assert!(manifest.contains("startupProbe:"));
+    assert!(manifest.contains("readinessProbe:"));
+    assert!(manifest.contains("livenessProbe:"));
+    assert!(
+        manifest.contains("readinessProbe:\n          httpGet: {path: /ready, port: 3000}"),
+        "readiness must target /ready"
+    );
+    assert!(
+        manifest.contains("livenessProbe:\n          httpGet: {path: /health, port: 3000}"),
+        "liveness must target /health"
+    );
+    assert!(
+        !manifest.contains("readinessProbe:\n          httpGet: {path: /health"),
+        "readiness must not target /health"
+    );
 }

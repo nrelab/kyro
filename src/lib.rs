@@ -3,6 +3,7 @@ pub mod config;
 pub mod device;
 pub mod distributed;
 pub mod error;
+pub mod memory_planner;
 pub mod metrics;
 pub mod model;
 pub mod scheduler;

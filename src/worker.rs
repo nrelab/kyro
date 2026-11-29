@@ -8,6 +8,7 @@ use rand::Rng;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Mutex, Notify};
 
 /// Stops the worker loop after repeated consecutive failures so a
@@ -95,7 +96,48 @@ impl Worker {
 
     /// Runs the worker loop, ticking the scheduler/model until the circuit
     /// breaker trips and the loop returns an error.
+    ///
+    /// Readiness is worker-owned: it stays false until model warm-up succeeds
+    /// and is cleared on every exit path, including fatal circuit-breaker
+    /// trips.
     pub async fn run_loop(&mut self, notify: Arc<Notify>) -> anyhow::Result<()> {
+        if let Err(e) = self.warm_up() {
+            self.metrics.worker_errors_total.inc();
+            self.set_ready(false);
+            return Err(anyhow::anyhow!("worker warm-up failed: {:?}", e));
+        }
+        self.metrics.worker_tripped.set(0.0);
+        self.set_ready(true);
+
+        let result = self.run_loop_inner(notify).await;
+        self.set_ready(false);
+        result
+    }
+
+    fn set_ready(&self, value: bool) {
+        if let Some(ready) = &self.ready {
+            ready.store(value, Ordering::SeqCst);
+        }
+    }
+
+    /// Runs one forward pass on a single token to prove the model/device path
+    /// works before advertising readiness.
+    fn warm_up(&mut self) -> Result<()> {
+        let input = Tensor::new(&[0u32], &self.device)?
+            .unsqueeze(0)?
+            .to_dtype(candle_core::DType::U32)?;
+        match &mut self.model {
+            LoadedModel::Standard(m) => {
+                m.forward(&input, 0)?;
+            }
+            LoadedModel::Quantized(q) => {
+                q.forward(&input, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_loop_inner(&mut self, notify: Arc<Notify>) -> anyhow::Result<()> {
         loop {
             match self.tick(&notify).await {
                 Ok(TickOutcome::Idle) => {}
@@ -148,7 +190,7 @@ impl Worker {
     /// was processed or the scheduler was idle.
     async fn tick(&mut self, notify: &Arc<Notify>) -> anyhow::Result<TickOutcome> {
         // Phase 1: Schedule (short lock hold)
-        let (to_prefill, _, mut work_batch) = {
+        let (to_prefill, _, mut work_batch, queue_waits) = {
             let mut scheduler = self.scheduler.lock().await;
             let (to_prefill, to_decode) = scheduler.schedule();
 
@@ -178,7 +220,6 @@ impl Worker {
                             temperature: req.temperature,
                             top_p: req.top_p,
                             is_prefill: true,
-                            grammar: req.grammar_processor.as_ref().map(|g| g.constraint.clone()),
                         });
                     } else if req.cached_prefix_len == req.prompt_tokens.len() {
                         let last_token: u32 = req.prompt_tokens.last().copied().unwrap_or(0);
@@ -189,7 +230,6 @@ impl Worker {
                             temperature: req.temperature,
                             top_p: req.top_p,
                             is_prefill: true,
-                            grammar: req.grammar_processor.as_ref().map(|g| g.constraint.clone()),
                         });
                     }
                 }
@@ -205,12 +245,12 @@ impl Worker {
                         temperature: req.temperature,
                         top_p: req.top_p,
                         is_prefill: false,
-                        grammar: req.grammar_processor.as_ref().map(|g| g.constraint.clone()),
                     });
                 }
             }
 
-            (to_prefill, to_decode, batch)
+            let queue_waits = std::mem::take(&mut scheduler.admitted_queue_waits);
+            (to_prefill, to_decode, batch, queue_waits)
         }; // Lock released here - compute can overlap with new request insertion
 
         // Phase 2: Execute model inference (no lock held)
@@ -226,19 +266,7 @@ impl Worker {
             };
 
             let next_token = if !logits.dims().is_empty() && logits.dims()[0] > 0 {
-                let logits = match &item.grammar {
-                    Some(crate::api::grammar::GrammarConstraint::Json) => {
-                        let mut proc = crate::api::grammar::GrammarLogitsProcessor::new(
-                            item.grammar.clone().unwrap(),
-                        );
-                        let vocab = logits.dims().last().copied().unwrap_or(0);
-                        match proc.apply_grammar_mask(&last_pos(&logits)?, vocab) {
-                            Ok(masked) => masked,
-                            Err(_) => return Err(anyhow::anyhow!("grammar mask failed")),
-                        }
-                    }
-                    _ => last_pos(&logits)?,
-                };
+                let logits = last_pos(&logits)?;
                 self.sample(&logits, item.temperature, item.top_p)?
             } else {
                 rand::rng().random_range(0..100)
@@ -255,6 +283,8 @@ impl Worker {
         {
             let mut scheduler = self.scheduler.lock().await;
 
+            let mut disconnected = Vec::new();
+            let mut backpressured = Vec::new();
             for res in results {
                 if let Some(req) = scheduler
                     .running_queue
@@ -263,10 +293,25 @@ impl Worker {
                 {
                     req.generated_tokens.push(res.token);
                     if let Some(sender) = &req.token_sender {
-                        let _ = sender.send(res.token);
+                        match sender.try_send(res.token) {
+                            Ok(()) => {}
+                            Err(TrySendError::Closed(_)) => disconnected.push(res.req_id),
+                            Err(TrySendError::Full(_)) => backpressured.push(res.req_id),
+                        }
                     }
                     self.metrics.total_tokens_generated.inc();
                 }
+            }
+
+            // A disconnected or persistently slow client must not pin KV
+            // blocks or grow memory. Cancel and release the request once.
+            for id in disconnected {
+                scheduler.cancel_request(id);
+                self.metrics.client_disconnected_total.inc();
+            }
+            for id in backpressured {
+                scheduler.cancel_request(id);
+                self.metrics.client_backpressure_total.inc();
             }
 
             // Advance prefills and cleanup finished requests
@@ -288,6 +333,9 @@ impl Worker {
             self.metrics
                 .kv_cache_usage
                 .set(scheduler.kv_cache_usage_percent());
+            for wait in &queue_waits {
+                self.metrics.queue_wait_ms.observe(*wait);
+            }
         }
 
         tokio::task::yield_now().await;
@@ -391,7 +439,6 @@ struct WorkItem {
     temperature: f32,
     top_p: f32,
     is_prefill: bool,
-    grammar: Option<crate::api::grammar::GrammarConstraint>,
 }
 
 fn last_pos(logits: &Tensor) -> Result<Tensor> {

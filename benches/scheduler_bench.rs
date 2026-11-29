@@ -8,7 +8,7 @@ fn scheduler_bench(c: &mut Criterion) {
             let bm = BlockManager::new(16, 4096, 1024);
             let mut sched = Scheduler::new(bm, SchedulerConfig::default());
             for i in 0..32u64 {
-                sched.add_request(Request {
+                let _ = sched.add_request(Request {
                     id: i,
                     prompt_tokens: vec![1; 128],
                     generated_tokens: Vec::new(),
@@ -21,6 +21,8 @@ fn scheduler_bench(c: &mut Criterion) {
                     priority: 0,
                     token_sender: None,
                     grammar_processor: None,
+                    owner: "bench".to_string(),
+                    enqueued_at: std::time::Instant::now(),
                 });
             }
             sched.schedule()

@@ -52,11 +52,23 @@ cargo build --release --features cuda
 
 ### 3. Run the Server
 
+With a real model and tokenizer (recommended):
+
 ```bash
+KYRO_MODEL_PATH=/path/to/model \
+KYRO_TOKENIZER_PATH=/path/to/tokenizer.json \
 cargo run --release
 ```
 
-The server starts on `http://localhost:3000`.
+For a quick local smoke test without model files, explicitly opt into the
+development-only dummy model and synthetic tokenizer:
+
+```bash
+KYRO_ALLOW_DUMMY_MODEL=true cargo run --release
+```
+
+The server starts on `http://localhost:3000`. The dummy path is rejected when
+`KYRO_ENV=production`.
 
 ### 4. Verify Health Endpoint
 

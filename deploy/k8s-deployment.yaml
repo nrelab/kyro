@@ -17,6 +17,11 @@ spec:
           runAsNonRoot: true
           runAsUser: 10001
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+          seccompProfile:
+            type: RuntimeDefault
         ports:
         - containerPort: 3000
         env:
@@ -26,22 +31,42 @@ spec:
           value: /models/llama3/tokenizer.json
         - name: KYRO_MODEL_NAME
           value: llama3
+        - name: KYRO_ENV
+          value: production
+        # Set KYRO_API_KEY_HASHES from a Secret to use built-in bearer auth.
+        # If a trusted authenticating gateway fronts Kyro instead, explicitly
+        # acknowledge that boundary:
+        - name: KYRO_TRUSTED_GATEWAY
+          value: "true"
         volumeMounts:
         - name: models
           mountPath: /models
           readOnly: true
+        - name: tmp
+          mountPath: /tmp
         resources:
+          requests:
+            cpu: "1"
+            memory: 4Gi
           limits:
             nvidia.com/gpu: "1"
+            memory: 16Gi
+        startupProbe:
+          httpGet: {path: /health, port: 3000}
+          periodSeconds: 5
+          failureThreshold: 60
         livenessProbe:
           httpGet: {path: /health, port: 3000}
           initialDelaySeconds: 10
         readinessProbe:
-          httpGet: {path: /health, port: 3000}
+          httpGet: {path: /ready, port: 3000}
           initialDelaySeconds: 5
+      terminationGracePeriodSeconds: 60
       volumes:
       - name: models
         hostPath: {path: /var/kyro/models}
+      - name: tmp
+        emptyDir: {}
 ---
 apiVersion: v1
 kind: Service

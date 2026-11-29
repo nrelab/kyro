@@ -1,23 +1,31 @@
 #![allow(dead_code)]
 
 use crate::api::tokenizer::LuminaTokenizer;
+use crate::config::AuthConfig;
 use crate::error::ApiError;
 use crate::metrics::EngineMetrics;
 use crate::scheduler::continuous_batching::{Request, Scheduler};
 use axum::{
-    extract::State,
+    extract::{Request as HttpRequest, State},
     http::StatusCode,
+    middleware::{self, Next},
     response::{
         sse::{Event, Sse},
         IntoResponse, Response,
     },
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{convert::Infallible, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Notify};
 use tracing::Instrument;
+
+/// Authenticated caller identity. With built-in auth enabled this is the
+/// matching SHA-256 key hash; otherwise it is `anonymous`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Principal(pub String);
 
 pub struct AppState {
     pub scheduler: Arc<Mutex<Scheduler>>,
@@ -31,6 +39,8 @@ pub struct AppState {
     pub max_messages: usize,
     pub ready: Arc<std::sync::atomic::AtomicBool>,
     pub request_timeout: Duration,
+    pub token_channel_capacity: usize,
+    pub auth: Arc<AuthConfig>,
 }
 
 impl AppState {
@@ -52,6 +62,8 @@ impl AppState {
             max_messages: 256,
             ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             request_timeout: Duration::from_secs(600),
+            token_channel_capacity: 256,
+            auth: Arc::new(AuthConfig::default()),
         }
     }
 
@@ -60,8 +72,18 @@ impl AppState {
         self
     }
 
+    pub fn with_auth(mut self, auth: AuthConfig) -> Self {
+        self.auth = Arc::new(auth);
+        self
+    }
+
     pub fn with_timeout(mut self, request_timeout: Duration) -> Self {
         self.request_timeout = request_timeout;
+        self
+    }
+
+    pub fn with_token_channel_capacity(mut self, capacity: usize) -> Self {
+        self.token_channel_capacity = capacity.max(1);
         self
     }
 
@@ -86,6 +108,61 @@ impl AppState {
         self.max_messages = max_messages;
         self
     }
+}
+
+/// Bearer-token authentication middleware for inference, cancellation,
+/// model listing, and metrics. `/health` and `/ready` stay unauthenticated.
+async fn require_auth(
+    State(state): State<Arc<AppState>>,
+    mut request: HttpRequest,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let principal = if state.auth.enabled() {
+        let token = request
+            .headers()
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| {
+                value
+                    .strip_prefix("Bearer ")
+                    .or_else(|| value.strip_prefix("bearer "))
+            })
+            .ok_or_else(|| ApiError::unauthorized("missing bearer token"))?;
+        let digest = Sha256::digest(token.as_bytes());
+        let hash = hex_encode(&digest);
+        let matched = state
+            .auth
+            .api_key_hashes
+            .iter()
+            .find(|configured| constant_time_eq(configured.as_bytes(), hash.as_bytes()))
+            .cloned()
+            .ok_or_else(|| ApiError::unauthorized("invalid API key"))?;
+        Principal(matched)
+    } else {
+        Principal("anonymous".to_string())
+    };
+
+    request.extensions_mut().insert(principal);
+    Ok(next.run(request).await)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{:02x}", byte));
+    }
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 #[derive(Debug, Deserialize)]
@@ -221,6 +298,7 @@ pub fn render_tools(tools: &[serde_json::Value]) -> String {
 
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
     Json(payload): Json<ChatCompletionRequest>,
 ) -> impl IntoResponse {
     let span = tracing::info_span!(
@@ -228,13 +306,14 @@ pub async fn chat_completions(
         model = %payload.model,
         stream = payload.stream.unwrap_or(false),
     );
-    chat_completions_inner(State(state), Json(payload))
+    chat_completions_inner(State(state), principal, Json(payload))
         .instrument(span)
         .await
 }
 
 async fn chat_completions_inner(
     State(state): State<Arc<AppState>>,
+    principal: Principal,
     Json(payload): Json<ChatCompletionRequest>,
 ) -> Response {
     if !state.ready.load(std::sync::atomic::Ordering::SeqCst) {
@@ -252,6 +331,16 @@ async fn chat_completions_inner(
     }
 
     if let Some(m) = &payload.messages {
+        for msg in m {
+            if let MessageContent::MultiModal(items) = &msg.content {
+                if items.iter().any(|item| item.image_url.is_some()) {
+                    return ApiError::unsupported(
+                        "image_url content is not supported on the text-only path",
+                    )
+                    .into_response();
+                }
+            }
+        }
         if m.len() > state.max_messages {
             return ApiError::bad_request(format!(
                 "Too many messages (max {})",
@@ -287,6 +376,15 @@ async fn chat_completions_inner(
     if let Some(tools) = &payload.tools {
         if tools.len() > 64 {
             return ApiError::bad_request("Too many tools (max 64)").into_response();
+        }
+    }
+    if let Some(rf) = &payload.response_format {
+        if rf.format_type != "text" {
+            return ApiError::unsupported(format!(
+                "response_format {:?} is not supported; constrained decoding is not implemented yet",
+                rf.format_type
+            ))
+            .into_response();
         }
     }
     if let Some(metrics) = &state.metrics {
@@ -345,14 +443,15 @@ async fn chat_completions_inner(
         }
     };
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<u32>(state.token_channel_capacity);
     let request_id = rand::random::<u64>();
+    let request_max_tokens = payload.max_tokens.unwrap_or(50);
 
     let request = Request {
         id: request_id,
         prompt_tokens,
         generated_tokens: Vec::new(),
-        max_tokens: payload.max_tokens.unwrap_or(50),
+        max_tokens: request_max_tokens,
         is_prefill: true,
         cached_prefix_len: 0,
         prefill_cursor: 0,
@@ -360,20 +459,21 @@ async fn chat_completions_inner(
         top_p: payload.top_p.unwrap_or(1.0),
         priority: payload.priority.unwrap_or(0),
         token_sender: Some(tx),
-        grammar_processor: match &payload.response_format {
-            Some(rf) if rf.format_type == "json_object" => {
-                Some(crate::api::grammar::GrammarLogitsProcessor::new(
-                    crate::api::grammar::GrammarConstraint::Json,
-                ))
-            }
-            _ => None,
-        },
+        grammar_processor: None,
+        owner: principal.0,
+        enqueued_at: std::time::Instant::now(),
     };
 
     // Add request to scheduler
     {
         let mut sched = state.scheduler.lock().await;
-        sched.add_request(request);
+        if sched.add_request(request).is_err() {
+            if let Some(metrics) = &state.metrics {
+                metrics.admission_rejected_total.inc();
+            }
+            return ApiError::too_many_requests("Engine is at capacity; retry later")
+                .into_response();
+        }
         if let Some(metrics) = &state.metrics {
             metrics
                 .queue_depth
@@ -388,15 +488,18 @@ async fn chat_completions_inner(
     if payload.stream.unwrap_or(false) {
         let tokenizer = state.tokenizer.clone();
         let timeout = state.request_timeout;
+        let max_tokens = request_max_tokens;
         let stream = async_stream::stream! {
             let mut ids: Vec<u32> = Vec::new();
             let mut prev_text = String::new();
+            let mut timed_out = false;
             let deadline = tokio::time::Instant::now() + timeout;
             loop {
                 let token = match tokio::time::timeout_at(deadline, rx.recv()).await {
                     Ok(Some(token)) => token,
                     Ok(None) => break,
                     Err(_) => {
+                        timed_out = true;
                         tracing::warn!(
                             request_id = request_id,
                             "stream timed out after {:?}",
@@ -434,6 +537,13 @@ async fn chat_completions_inner(
                 };
                 yield Ok::<Event, Infallible>(Event::default().data(serde_json::to_string(&chunk).unwrap()));
             }
+            let finish_reason = if timed_out {
+                "timeout"
+            } else if ids.len() >= max_tokens {
+                "stop"
+            } else {
+                "cancelled"
+            };
             let final_chunk = ChatCompletionStreamResponse {
                 id: format!("chatcmpl-{}", request_id),
                 object: "chat.completion.chunk".to_string(),
@@ -442,7 +552,7 @@ async fn chat_completions_inner(
                 choices: vec![StreamChoice {
                     index: 0,
                     delta: Delta { content: None },
-                    finish_reason: Some("stop".to_string()),
+                    finish_reason: Some(finish_reason.to_string()),
                 }],
             };
             yield Ok::<Event, Infallible>(Event::default().data(serde_json::to_string(&final_chunk).unwrap()));
@@ -514,16 +624,21 @@ async fn chat_completions_inner(
 
 pub async fn cancel_handler(
     State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
     Json(payload): Json<CancelRequest>,
 ) -> impl IntoResponse {
     if !state.ready.load(std::sync::atomic::Ordering::SeqCst) {
         return ApiError::unavailable("Engine is not ready").into_response();
     }
     let mut sched = state.scheduler.lock().await;
-    if sched.cancel_request(payload.request_id) {
+    if sched.cancel_request_for(payload.request_id, Some(&principal.0)) {
+        if let Some(metrics) = &state.metrics {
+            metrics.requests_cancelled_total.inc();
+        }
         tracing::info!(request_id = payload.request_id, "request cancelled");
         (StatusCode::OK, "cancelled").into_response()
     } else {
+        // Do not reveal whether an unknown ID belongs to another principal.
         ApiError::bad_request(format!("No such request: {}", payload.request_id)).into_response()
     }
 }
@@ -539,6 +654,18 @@ pub async fn metrics_handler(State(state): State<Arc<AppState>>) -> impl IntoRes
                     .queue_depth
                     .set((sched.waiting_queue.len() + sched.running_queue.len()) as f64);
                 metrics.kv_cache_usage.set(sched.kv_cache_usage_percent());
+                metrics
+                    .prefix_tokens_reused
+                    .set(sched.block_manager.prefix_tokens_reused() as f64);
+                metrics
+                    .cache_evictions_total
+                    .set(sched.block_manager.cache_evictions() as f64);
+                metrics
+                    .kv_allocated_bytes
+                    .set(sched.block_manager.allocated_bytes() as f64);
+                metrics
+                    .kv_peak_allocated_bytes
+                    .set(sched.block_manager.peak_allocated_bytes() as f64);
                 drop(sched);
             }
             use prometheus::Encoder;
@@ -573,9 +700,14 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> impl IntoRespons
 }
 
 pub fn app(state: Arc<AppState>) -> Router {
-    Router::new()
+    let protected = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/cancel", post(cancel_handler))
+        .route("/v1/models", get(list_models))
+        .route("/metrics", get(metrics_handler))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    let public = Router::new()
         .route("/health", get(|| async { "OK" }))
         .route(
             "/ready",
@@ -587,10 +719,9 @@ pub fn app(state: Arc<AppState>) -> Router {
                     (StatusCode::SERVICE_UNAVAILABLE, "not ready").into_response()
                 }
             }),
-        )
-        .route("/v1/models", get(list_models))
-        .route("/metrics", get(metrics_handler))
-        .with_state(state)
+        );
+
+    public.merge(protected).with_state(state)
 }
 
 #[cfg(test)]

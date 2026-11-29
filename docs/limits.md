@@ -15,11 +15,27 @@
 
 ## Constrained decoding
 
-`response_format: {"type": "json_object"}` activates
-`GrammarLogitsProcessor` in `src/api/grammar.rs`, which masks logits to a
-JSON-compatible token set before sampling. Regex constraints are accepted
-but currently fall back to no masking (see issue #3 follow-up); structured
-JSON-schema decoding should build on the same mask path.
+Constrained decoding is **not implemented**. `response_format` values other
+than `{"type": "text"}` (including `json_object`, `json_schema`, and regex)
+are rejected with `400` and an explicit "not supported" message. The
+`GrammarLogitsProcessor` type remains as a reserved hook, but it returns an
+error for JSON and regex instead of applying a heuristic token allowlist.
+Real tokenizer-aware grammar/schema support is tracked as KYRO-001 and
+KYRO-002 in `TODO.md`.
+
+## Tool definitions
+
+The `tools` request field is a **prompt hint only**. Tool metadata is rendered
+into the prompt so a model may mention a call, but Kyro does not return
+structured `tool_calls`, validate arguments, execute tools, or accept `tool`
+role results. Do not treat this as OpenAI tool-call compatibility. Structured
+tool calling is tracked as KYRO-019.
+
+## Multimodal input
+
+Image, audio, and video content items are **not supported**. Requests containing
+`image_url` are rejected with `400` instead of silently ignoring the payload.
+Only text content is rendered into the prompt.
 
 ## Quantization paths
 
