@@ -31,12 +31,12 @@ fn main() -> anyhow::Result<()> {
     println!("Loading GGUF model from {} ...", model_path);
     let loader = ModelLoader::new(&model_path)?;
     assert!(loader.is_gguf, "loader should detect GGUF format");
-    let model = loader.load(&device, dist)?;
+    let mut model = loader.load(&device, dist)?;
     println!("Model loaded: {:?}", std::mem::discriminant(&model));
 
     // Run a small forward pass to verify the model works.
     let prompt = Tensor::new(&[1u32, 15043, 3186, 29892], &device)?.unsqueeze(0)?;
-    let logits = match &model {
+    let logits = match &mut model {
         LoadedModel::Standard(m) => m.forward(&prompt, 0)?,
         LoadedModel::Quantized(q) => q.forward(&prompt, 0)?,
     };

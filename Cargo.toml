@@ -9,9 +9,9 @@ description = "A high-performance ML inference engine"
 license = "MIT"
 
 [dependencies]
-candle-core = "0.10.2"
-candle-nn = "0.10.2"
-candle-transformers = "0.10.2"
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
+candle-transformers = "0.11.1"
 safetensors = "0.3.1"
 tokio = { version = "1.35", features = ["full"] }
 axum = { version = "0.7", features = ["macros"] }
@@ -53,7 +53,7 @@ criterion = "0.5"
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
 tokenizers = "0.22"
-candle-core = "0.10.2"
+candle-core = "0.11.1"
 prometheus = "0.14"
 serde_json = "1.0"
 axum = "0.7"
